@@ -3,6 +3,7 @@ from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import or_, and_, desc, func
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
 from dotenv import load_dotenv
 from functools import wraps
 from datetime import datetime, timedelta
@@ -15,12 +16,19 @@ load_dotenv()
 
 app = Flask(__name__)
 
-secret_key = os.getenv('SECRET_KEY', 'soiltrack_secret_key_2026_super_secure_987')
+secret_key = os.getenv('SECRET_KEY')
+if not secret_key:
+    print("SECURITY WARNING: SECRET_KEY not set in environment; using fallback key. Set SECRET_KEY in .env for production.")
+    secret_key = 'soiltrack_secret_key_2026_super_secure_987'
 app.secret_key = secret_key
 
-# Task 4 & Task 5: CSRF protection and 30-minute session timeout
+# CSRF protection, 30-minute session timeout, and hardened session cookies
 csrf = CSRFProtect(app)
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+if os.getenv('SESSION_COOKIE_SECURE', '').lower() == 'true':
+    app.config['SESSION_COOKIE_SECURE'] = True
 
 # Database Configuration (Supports Cloud MySQL, Railway, Render, PythonAnywhere & SQLite fallback)
 db_url = os.getenv('DATABASE_URL') or os.getenv('JAWSDB_URL') or os.getenv('CLEARDB_DATABASE_URL')
@@ -52,7 +60,18 @@ def internal_server_error(e):
     import traceback
     error_trace = traceback.format_exc()
     print("500 INTERNAL SERVER ERROR TRACEBACK:\n", error_trace)
-    return f"<div style='font-family:monospace;padding:30px;'><h3>500 Internal Server Error</h3><pre>{error_trace}</pre></div>", 500
+    if request.path.startswith('/api/'):
+        return jsonify({'success': False, 'error': 'Internal server error'}), 500
+    if app.debug:
+        return f"<div style='font-family:monospace;padding:30px;'><h3>500 Internal Server Error</h3><pre>{error_trace}</pre></div>", 500
+    return (
+        "<div style='font-family:sans-serif;max-width:520px;margin:60px auto;padding:24px;"
+        "border:1px solid #DDD9CF;border-radius:12px;background:#fff;'>"
+        "<h3 style='color:#A83030;margin-top:0;'>500 — Unexpected Server Error</h3>"
+        "<p style='color:#5C5849;'>Something went wrong while processing your request. "
+        "Please try again or contact the lab administrator.</p>"
+        "<a href='/' style='color:#4A7C59;font-weight:600;'>← Back to Dashboard</a></div>"
+    ), 500
 
 ROLE_LABELS = {
     'chemist': 'Chemist',
@@ -210,6 +229,8 @@ def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Authentication required'}), 401
             flash('Please login to continue.', 'error')
             return redirect(url_for('login'))
         return f(*args, **kwargs)
@@ -219,9 +240,13 @@ def staff_or_admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Authentication required'}), 401
             flash('Please login to continue.', 'error')
             return redirect(url_for('login'))
         if session.get('role') not in ('chemist', 'hod', 'field_officer', 'admin', 'staff'):
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Permission denied'}), 403
             flash('You do not have permission to do that.', 'error')
             return redirect(url_for('all_samples'))
         return f(*args, **kwargs)
@@ -231,9 +256,13 @@ def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Authentication required'}), 401
             flash('Please login to continue.', 'error')
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
+            if request.path.startswith('/api/'):
+                return jsonify({'success': False, 'error': 'Admin access required'}), 403
             flash('Only Admin can do that.', 'error')
             return redirect(url_for('all_samples'))
         return f(*args, **kwargs)
@@ -314,9 +343,20 @@ def generate_sample_id(village, taluka=None, address=None):
     else:
         prefix = v_code
 
-    cnt = Sample.query.filter(Sample.sample_id.like(f"{prefix}%")).count()
-    seq_str = str(cnt + 1).zfill(2)
-    return f"{prefix}{seq_str}"
+    existing_ids = [
+        row[0]
+        for row in db.session.query(Sample.sample_id).filter(Sample.sample_id.like(f"{prefix}%")).all()
+    ]
+    max_seq = 0
+    for sid in existing_ids:
+        suffix = sid[len(prefix):]
+        if suffix.isdigit():
+            max_seq = max(max_seq, int(suffix))
+    next_seq = max_seq + 1
+    existing_set = set(existing_ids)
+    while f"{prefix}{str(next_seq).zfill(2)}" in existing_set:
+        next_seq += 1
+    return f"{prefix}{str(next_seq).zfill(2)}"
 
 def get_fertility_score(ph, nitrogen, phosphorus, potassium):
     """Returns (category, ratio) — same Fertile/Moderate/Poor logic as before,
@@ -570,8 +610,15 @@ def login_post():
     flash(f'Welcome back, {user.fullname or user.username}!', 'success')
     return redirect(url_for('dashboard'))
 
+def _can_access_registration():
+    """Only Admins can register users (or initial setup if zero users exist)."""
+    return session.get('role') == 'admin' or User.query.count() == 0
+
 @app.route('/register', methods=['GET'])
 def register():
+    if not _can_access_registration():
+        flash('Only an Administrator can create new user accounts. Please contact your Admin.', 'error')
+        return redirect(url_for('dashboard') if 'user_id' in session else url_for('login'))
     list(get_flashed_messages())  # clear any stray flash messages
     admin_count = User.query.filter_by(role='admin').count()
     can_create_admin = admin_count < 2
@@ -579,6 +626,10 @@ def register():
 
 @app.route('/register', methods=['POST'])
 def register_post():
+    if not _can_access_registration():
+        flash('Only an Administrator can create new user accounts.', 'error')
+        return redirect(url_for('dashboard') if 'user_id' in session else url_for('login'))
+
     fullname = request.form.get('fullname', '').strip()
     username = request.form.get('username', '').strip()
     password = request.form.get('password', '')
@@ -593,12 +644,15 @@ def register_post():
     if role == 'admin' and not can_create_admin:
         return render_template(
             'register.html',
-            error='Maximum limit of 2 Admin accounts has been reached for this system. Please register as Chemist or Field Officer.',
+            error='Maximum limit of 2 Admin accounts has been reached for this system. Please register as Chemist or HOD.',
             can_create_admin=can_create_admin
         )
 
     if not username or not password:
         return render_template('register.html', error='Username and password are required.', can_create_admin=can_create_admin)
+
+    if len(password) < 6:
+        return render_template('register.html', error='Password must be at least 6 characters long.', can_create_admin=can_create_admin)
 
     if password != confirm_password:
         return render_template('register.html', error='Passwords do not match. Please try again.', can_create_admin=can_create_admin)
@@ -615,49 +669,28 @@ def register_post():
     )
     db.session.add(new_user)
     db.session.commit()
+    if session.get('role') == 'admin':
+        flash(f'User account "{username}" ({ROLE_LABELS.get(role, role)}) created successfully!', 'success')
+        return redirect(url_for('users'))
     flash('Account created successfully! Please login.', 'success')
     return redirect(url_for('login'))
 
 @app.route('/forgot-password', methods=['POST'])
 def forgot_password_post():
-    username = request.form.get('username', '').strip()
-    fullname = request.form.get('fullname', '').strip()
-    new_password = request.form.get('new_password', '')
-    confirm_password = request.form.get('confirm_password', '')
-
-    if not username or not fullname or not new_password:
-        flash('Username, Full Name, and new password are required.', 'error')
-        return redirect(url_for('login'))
-
-    if new_password != confirm_password:
-        flash('New passwords do not match. Please try again.', 'error')
-        return redirect(url_for('login'))
-
-    user = User.query.filter_by(username=username).first()
-    if not user:
-        flash('User account not found with that username.', 'error')
-        return redirect(url_for('login'))
-
-    # Verify registered Full Name matches (case-insensitive)
-    if user.fullname and user.fullname.strip().lower() != fullname.lower():
-        flash('Full Name verification failed. Please enter your registered Full Name.', 'error')
-        return redirect(url_for('login'))
-
-    user.password = generate_password_hash(new_password)
-    user.failed_attempts = 0
-    user.last_failed_at = None
-    db.session.commit()
-
-    flash('🎉 Password reset successfully! You can now log in with your new password.', 'success')
+    flash('Self-service password reset is disabled for security. Please contact your Administrator to reset your password.', 'error')
     return redirect(url_for('login'))
 
 def seed_admin_account():
     admin = User.query.filter_by(username='admin').first()
     if not admin:
+        init_pw = os.getenv('ADMIN_INIT_PASSWORD')
+        if not init_pw:
+            print("SECURITY NOTICE: ADMIN_INIT_PASSWORD not set; initial 'admin' seeded with default password. Change it immediately after login.")
+            init_pw = 'admin123'
         db.session.add(User(
             fullname='Administrator',
             username='admin',
-            password=generate_password_hash('admin123'),
+            password=generate_password_hash(init_pw),
             role='admin'
         ))
         db.session.commit()
@@ -817,9 +850,11 @@ def save_sample():
     except ValueError:
         testing_fee = 0.0
 
+    taluka = request.form.get('taluka')
     new_sample = Sample(
-        sample_id       = generate_sample_id(village, taluka=request.form.get('taluka'), address=request.form.get('address')),
+        sample_id       = generate_sample_id(village, taluka=taluka, address=request.form.get('address')),
         village         = village,
+        taluka          = taluka,
         sample_type     = request.form.get('sample_type'),
         farmer_name     = request.form.get('farmer_name'),
         collection_date = request.form.get('collection_date'),
@@ -942,7 +977,10 @@ def bulk_add_post():
         flash('Please select an Excel (.xlsx) or CSV (.csv) file to upload.', 'error')
         return redirect(url_for('bulk_add'))
 
-    filename = uploaded_file.filename
+    filename = secure_filename(uploaded_file.filename)
+    if not filename:
+        flash('Invalid filename. Please rename your file and upload again.', 'error')
+        return redirect(url_for('bulk_add'))
     lower_filename = filename.lower()
     if not (lower_filename.endswith('.csv') or lower_filename.endswith('.xlsx') or lower_filename.endswith('.xls')):
         flash('Invalid file format. Please upload a .csv or .xlsx file.', 'error')
@@ -1245,10 +1283,16 @@ def bulk_process_post():
         val_cu = parse_float(col_cu)
 
         # IF SAMPLE EXISTS: UPDATE / REPLACE EXISTING SAMPLE RECORD
+        has_chem_vals = any(v is not None for v in [
+            val_ph, val_ec, val_oc, val_n, val_p, val_k,
+            val_s, val_zn, val_b, val_fe, val_mn, val_cu
+        ])
+
         if existing_sample:
             if farmer_name: existing_sample.farmer_name = farmer_name
             if phone_number: existing_sample.phone_number = phone_number
             if address: existing_sample.address = address
+            if taluka: existing_sample.taluka = taluka
             if crop: existing_sample.crop = crop
             if scheme: existing_sample.scheme = scheme
             if testing_fee > 0: existing_sample.testing_fee = testing_fee
@@ -1266,6 +1310,10 @@ def bulk_process_post():
             if val_fe is not None: existing_sample.iron = val_fe
             if val_mn is not None: existing_sample.manganese = val_mn
             if val_cu is not None: existing_sample.copper = val_cu
+
+            if has_chem_vals:
+                db.session.flush()
+                sync_lab_tables(existing_sample)
             
             updated_count += 1
             continue
@@ -1280,6 +1328,7 @@ def bulk_process_post():
         new_sample = Sample(
             sample_id=sample_id,
             village=village,
+            taluka=taluka,
             farmer_name=farmer_name,
             phone_number=phone_number,
             address=address,
@@ -1303,6 +1352,9 @@ def bulk_process_post():
             copper=val_cu
         )
         db.session.add(new_sample)
+        if has_chem_vals:
+            db.session.flush()
+            sync_lab_tables(new_sample)
         imported_count += 1
 
     db.session.commit()
@@ -1391,7 +1443,7 @@ def _delete_sample_child_records(sample_ids):
     if test_res_ids:
         TestResult.query.filter(TestResult.id.in_(test_res_ids)).delete(synchronize_session=False)
 
-@app.route('/delete/<int:id>')
+@app.route('/delete/<int:id>', methods=['POST'])
 @staff_or_admin_required
 def delete_sample(id):
     sample = db.session.get(Sample, id)
@@ -1581,15 +1633,44 @@ def get_included_params(sample):
 
 # ── API Routes ──
 @app.route('/api/factors')
+@login_required
 def api_factors():
     return jsonify(get_factors_dict())
 
 @app.route('/api/units')
+@login_required
 def api_units():
     return jsonify(PARAMETER_UNITS)
 
+def _validate_lab_payload(data):
+    """Validate numeric soil chemistry inputs from Lab Calculation API requests."""
+    if not isinstance(data, dict):
+        return 'Invalid JSON payload'
+    numeric_fields = [
+        'ph', 'ec', 'observed_ec', 'ec_temperature',
+        'nitrogen', 'n_burette_a', 'n_burette_b',
+        'phosphorus', 'abs_phosphorus', 'potassium', 'abs_potassium',
+        'organic_carbon', 'abs_organic_carbon', 'boron', 'abs_boron',
+        'sulphur', 'abs_sulphur', 'zinc', 'abs_zinc',
+        'iron', 'abs_iron', 'manganese', 'abs_manganese', 'copper', 'abs_copper',
+    ]
+    for field in numeric_fields:
+        val = data.get(field)
+        if val is None or val == '':
+            continue
+        try:
+            num = float(val)
+        except (ValueError, TypeError):
+            return f'Invalid numeric value for {field}'
+        if field == 'ph' and not (0.0 <= num <= 14.0):
+            return 'pH must be between 0 and 14'
+        if field != 'ph' and field != 'ec_temperature' and num < 0:
+            return f'{field} cannot be negative'
+    return None
+
 # ── UPDATED: returns ALL fields for auto-fill ──
 @app.route('/api/sample-by-id/<sample_id>')
+@staff_or_admin_required
 def api_sample_by_id(sample_id):
     sample = Sample.query.filter_by(sample_id=sample_id).first()
     if not sample:
@@ -1649,12 +1730,16 @@ def api_sample_by_id(sample_id):
     })
 
 @app.route('/api/save-sample', methods=['POST'])
+@staff_or_admin_required
 def api_save_sample():
     """
     Kept for the Lab Calculation wizard's own save path
     (chemistry parameters only — basic info is set at /add time).
     """
     data = request.get_json()
+    err = _validate_lab_payload(data)
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
     sample_id = data.get('sample_id')
     sample = Sample.query.filter_by(sample_id=sample_id).first() if sample_id else None
 
@@ -1711,11 +1796,15 @@ def api_save_sample():
     return jsonify({'success': True, 'sample_id': sample.sample_id})
 
 @app.route('/api/update-sample/<sample_id>', methods=['POST'])
+@staff_or_admin_required
 def api_update_sample(sample_id):
     sample = Sample.query.filter_by(sample_id=sample_id).first()
     if not sample:
-        return jsonify({'success': False, 'error': 'Sample not found'})
+        return jsonify({'success': False, 'error': 'Sample not found'}), 404
     data = request.get_json()
+    err = _validate_lab_payload(data)
+    if err:
+        return jsonify({'success': False, 'error': err}), 400
     sample.ph              = data.get('ph') or sample.ph
     sample.ec              = data.get('ec') or sample.ec
     sample.nitrogen        = data.get('nitrogen') or sample.nitrogen
@@ -1797,11 +1886,11 @@ def get_param_5level_rating(param, val):
         if val < 0.2:
             return {**C_LOWER, 'range': range_str}
         elif val <= 0.8:
-            return {**C_MODERATE, 'range': range_str}
-        elif val <= 1.6:
-            return {**C_HIGH, 'range': range_str}
-        elif val <= 2.5:
             return {**C_LOW, 'range': range_str}
+        elif val <= 1.6:
+            return {**C_MODERATE, 'range': range_str}
+        elif val <= 2.5:
+            return {**C_HIGH, 'range': range_str}
         else:
             return {**C_HIGHER, 'range': range_str}
 
@@ -2001,6 +2090,40 @@ CROP_RECOMMENDED_DOSES = {
     'Nachani': {'n': 80, 'p': 40, 'k': 40, 'fym': 5, 'unit': 'Kg Per Hectare'},
 }
 
+def _normalize_crop_text(name):
+    cleaned = re.sub(r'[()]', ' ', name or '').lower()
+    cleaned = cleaned.replace('hybrid', ' ')
+    return ' '.join(cleaned.split())
+
+def _resolve_crop_dose(crop_name):
+    if crop_name in CROP_RECOMMENDED_DOSES:
+        return CROP_RECOMMENDED_DOSES[crop_name]
+    norm = _normalize_crop_text(crop_name)
+    # 1. Normalized exact match (handles "Mango (1st year)" -> "Mango 1st year")
+    for k, v in CROP_RECOMMENDED_DOSES.items():
+        if _normalize_crop_text(k) == norm:
+            return v
+    # 2. Singular/plural & substring match (handles "Bitter Gourd" -> "Bitter Gourds")
+    for k, v in CROP_RECOMMENDED_DOSES.items():
+        kn = _normalize_crop_text(k)
+        if kn in norm or norm in kn or norm.rstrip('s') == kn.rstrip('s'):
+            return v
+    # 3. Multi-year fruit/spice crop year-stage fallback (e.g. "Chikku (7th year)" -> nearest Chikku stage)
+    base_word = norm.split()[0] if norm else ''
+    if base_word:
+        candidates = [(k, v) for k, v in CROP_RECOMMENDED_DOSES.items() if _normalize_crop_text(k).startswith(base_word)]
+        if candidates:
+            yr_match = re.search(r'(\d+)', norm)
+            if yr_match:
+                target_yr = int(yr_match.group(1))
+                best = min(
+                    candidates,
+                    key=lambda item: abs(int(re.search(r'(\d+)', item[0]).group(1)) - target_yr) if re.search(r'(\d+)', item[0]) else 999
+                )
+                return best[1]
+            return candidates[0][1]
+    return CROP_RECOMMENDED_DOSES['Paddy']
+
 def get_detailed_recommendations(sample, ratings):
     raw_crop = (sample.crop or '').strip()
     if not raw_crop or raw_crop in ['—', '-', 'None', 'Null', '']:
@@ -2014,16 +2137,7 @@ def get_detailed_recommendations(sample, ratings):
         }
 
     crop_name = raw_crop
-    # Check if crop exists in dataset or fuzzy match
-    dose = CROP_RECOMMENDED_DOSES.get(crop_name)
-    if not dose:
-        # Default fallback match for Mango / Cashew / Paddy
-        for k in CROP_RECOMMENDED_DOSES:
-            if k.lower() in crop_name.lower() or crop_name.lower() in k.lower():
-                dose = CROP_RECOMMENDED_DOSES[k]
-                break
-    if not dose:
-        dose = CROP_RECOMMENDED_DOSES['Paddy']
+    dose = _resolve_crop_dose(crop_name)
 
     n_val = sample.nitrogen
     p_val = sample.phosphorus
@@ -2161,10 +2275,16 @@ def users():
     all_users = User.query.all()
     return render_template('users.html', users=all_users)
 
-@app.route('/delete_user/<int:id>')
+@app.route('/delete_user/<int:id>', methods=['POST'])
 @admin_required
 def delete_user(id):
-    user = User.query.get_or_404(id)
+    user = db.session.get(User, id)
+    if not user:
+        flash('User not found.', 'error')
+        return redirect(url_for('users'))
+    if user.id == session.get('user_id'):
+        flash('You cannot delete your own active administrator account.', 'error')
+        return redirect(url_for('users'))
     db.session.delete(user)
     db.session.commit()
     flash('User deleted successfully!', 'success')
@@ -2173,12 +2293,15 @@ def delete_user(id):
 @app.route('/reset_user_password/<int:id>', methods=['POST'])
 @admin_required
 def reset_user_password(id):
-    user = User.query.get_or_404(id)
+    user = db.session.get(User, id)
+    if not user:
+        flash('User not found.', 'error')
+        return redirect(url_for('users'))
     new_password = request.form.get('new_password', '')
     confirm_password = request.form.get('confirm_password', '')
 
-    if not new_password:
-        flash('Password cannot be empty.', 'error')
+    if not new_password or len(new_password) < 6:
+        flash('Password must be at least 6 characters long.', 'error')
         return redirect(url_for('users'))
 
     if new_password != confirm_password:
@@ -2204,9 +2327,7 @@ def logout():
 def generate_bill(id):
     sample = db.session.get(Sample, id)
     if not sample:
-        sample = Sample.query.first()
-    if not sample:
-        flash("No sample found.", "error")
+        flash("Sample not found.", "error")
         return redirect(url_for('all_samples'))
 
     # Calculate Indian Financial Year (1 April - 31 March)
@@ -2240,4 +2361,5 @@ except Exception as e:
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=True)
+    debug_mode = os.getenv('FLASK_DEBUG', 'false').lower() == 'true'
+    app.run(host='0.0.0.0', port=port, debug=debug_mode)

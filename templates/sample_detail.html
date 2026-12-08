@@ -256,7 +256,11 @@
             <div class="danger-zone-title">⚠️ Delete this sample</div>
             <div class="danger-zone-sub">This permanently removes the sample and its records. This cannot be undone.</div>
         </div>
-        <a href="/delete/{{ sample.id }}" class="btn-delete" onclick="return confirm('Are you sure you want to delete this sample?')">🗑 Delete Sample</a>
+        <form method="POST" action="/delete/{{ sample.id }}" style="margin:0;"
+              onsubmit="return confirm('Are you sure you want to delete this sample?')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+            <button type="submit" class="btn-delete">🗑 Delete Sample</button>
+        </form>
     </div>
 
     <div style="margin-top:20px">

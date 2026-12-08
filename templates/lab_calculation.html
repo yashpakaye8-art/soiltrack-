@@ -883,9 +883,9 @@ function getJSParamRating(param, val) {
         return C_HIGHER;
     } else if (param === 'ec') {
         if (val < 0.2) return C_LOWER;
-        if (val <= 0.8) return C_MODERATE;
-        if (val <= 1.6) return C_HIGH;
-        if (val <= 2.5) return C_LOW;
+        if (val <= 0.8) return C_LOW;
+        if (val <= 1.6) return C_MODERATE;
+        if (val <= 2.5) return C_HIGH;
         return C_HIGHER;
     } else if (param === 'organic_carbon') {
         if (val < 0.25) return C_LOWER;

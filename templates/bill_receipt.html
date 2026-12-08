@@ -309,7 +309,7 @@
             </div>
             <div class="info-row">
                 <div class="info-label">ADDRESS / VILLAGE</div>
-                <div class="info-val">{{ sample.address or sample.village }}, Sangameshwar, Ratnagiri</div>
+                <div class="info-val">{{ sample.address or sample.village or '—' }}{% if sample.taluka %}, {{ sample.taluka }}{% endif %}</div>
             </div>
         </div>
         <div>
@@ -346,7 +346,7 @@
                     <div style="font-size:9px; color:#64748B; margin-top:2px;">Private Sample Fee Code: PST-{{ sample.sample_id }}</div>
                 </td>
                 <td>pH, EC, Organic Carbon, Nitrogen, Phosphorus, Potassium, Micronutrients</td>
-                <td class="amount-col">₹ {{ "%.2f"|format(sample.testing_fee or 550.0) }}</td>
+                <td class="amount-col">₹ {{ "%.2f"|format(sample.testing_fee if sample.testing_fee is not none else 0.0) }}</td>
             </tr>
         </tbody>
     </table>
@@ -355,7 +355,7 @@
     <div class="total-box-wrap" style="justify-content: flex-end;">
         <div>
             <span style="font-size:11px; font-weight:700; color:#475569; margin-right:8px;">TOTAL FEE AMOUNT:</span>
-            <span class="grand-total">₹ {{ "%.2f"|format(sample.testing_fee or 550.0) }}</span>
+            <span class="grand-total">₹ {{ "%.2f"|format(sample.testing_fee if sample.testing_fee is not none else 0.0) }}</span>
         </div>
     </div>
 

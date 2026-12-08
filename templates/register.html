@@ -268,10 +268,10 @@
             <input type="text" name="username" placeholder="Choose a username" required>
 
             <label>Password</label>
-            <input type="password" name="password" placeholder="Choose a password" required>
+            <input type="password" name="password" placeholder="Minimum 6 characters" minlength="6" required>
 
             <label>Confirm Password</label>
-            <input type="password" name="confirm_password" placeholder="Repeat password" required>
+            <input type="password" name="confirm_password" placeholder="Repeat password" minlength="6" required>
 
             <!-- Role selector (Chemist, HOD, Admin) -->
             <label>Role</label>
@@ -296,7 +296,11 @@
         </form>
 
         <div class="back-link">
-            Already have an account? <a href="/login">Sign In</a>
+            {% if session.get('role') == 'admin' %}
+                <a href="/users">← Back to User Management</a>
+            {% else %}
+                Already have an account? <a href="/login">Sign In</a>
+            {% endif %}
         </div>
 
     </div>
