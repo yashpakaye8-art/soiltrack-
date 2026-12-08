@@ -681,8 +681,7 @@ def forgot_password_post():
     return redirect(url_for('login'))
 
 def seed_admin_account():
-    admin = User.query.filter_by(username='admin').first()
-    if not admin:
+    if User.query.filter_by(role='admin').count() == 0:
         init_pw = os.getenv('ADMIN_INIT_PASSWORD')
         if not init_pw:
             print("SECURITY NOTICE: ADMIN_INIT_PASSWORD not set; initial 'admin' seeded with default password. Change it immediately after login.")
